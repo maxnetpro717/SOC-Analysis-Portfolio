@@ -1,10 +1,10 @@
 # Lab 02 — Detecting Anonymizer Infrastructure with Suricata
 
-A home lab investigation demonstrating threat hunting in passive logs to identify VPN/anonymizer traffic that no IDS rule had flagged.
+A home lab investigation demonstrating threat hunting in passive logs to identify VPN/anonymizer traffic that no IDS rule had flagged. The investigation surfaced a multi-domain rotating backend used by a browser-based VPN extension, illustrating the value of pattern-based detection over single-indicator blocklists.
 
 ## Summary
 
-While exploring eve.json output on a freshly installed Suricata IDS, I identified suspicious HTTP traffic to an unfamiliar domain. Through passive log analysis, OSINT lookups, and process-of-elimination testing, I traced the traffic to the Browsec VPN browser extension and classified the destination as anonymizer infrastructure.
+While exploring `eve.json` output on a freshly installed Suricata IDS, I identified suspicious HTTP traffic to a series of unfamiliar domains sharing the same beacon pattern. Through passive log analysis, OSINT lookups, and process-of-elimination testing, I traced the traffic to the Browsec VPN browser extension and classified the destinations as commercial anonymizer infrastructure rotating across multiple parent domains.
 
 No alert had fired. The finding came entirely from threat hunting in passive Suricata logs.
 
@@ -19,23 +19,34 @@ No alert had fired. The finding came entirely from threat hunting in passive Sur
 
 ## Initial Observation
 
-While tailing /var/log/suricata/eve.json filtered to HTTP events, I noticed repeated GET requests to za8.cacheflow.live:
+While tailing `/var/log/suricata/eve.json` filtered to HTTP events, I noticed repeated GET requests to a series of related domains, all sharing the same structural pattern:
 
-- URL pattern: /api/test?<random_number>
+- `za8.cacheflow.live`
+- `bg3.cachequick.pro`
+- `at3.cachequick.live`
+- `be24.speedstream.info`
+- `ca3.datadistribute.live`
+
+Every request shared the same traits:
+
+- URL pattern: `/api/test?<random_number>`
 - Method: GET
 - Status: 200
-- Response size: 18 bytes
+- Response size: ~18 bytes
 - Protocol: plain HTTP (port 80)
-- Auto-generated subdomain pattern (za8.)
+- Auto-generated subdomains using country codes (`za`, `bg`, `at`, `be`, `ca`)
+- Identical Chrome User-Agent across all events
 
 Several signals stood out:
 
-1. Plain HTTP rather than HTTPS - unusual for a modern API endpoint
-2. Tiny consistent response size - characteristic of beacon/heartbeat traffic
-3. Auto-generated subdomain - common in rotating or sharded infrastructure
-4. Repetitive timing - 12 events in a short window
+1. Plain HTTP rather than HTTPS — unusual for a modern API endpoint
+2. Tiny consistent response size — characteristic of beacon/heartbeat traffic
+3. Auto-generated subdomains across multiple parent domains — a rotation pattern
+4. Repetitive timing — events appeared in rapid bursts
 
-Critically, no Suricata alert fired for this traffic. The finding was made by hunting through passive logs.
+**Critically, no Suricata alert fired for this traffic.** The finding was made entirely by hunting through passive logs.
+
+![Suricata eve.json showing repeated HTTP beacons to multiple anonymizer domains](images/cacheflow-eve-json-events.png)
 
 ## Investigation Steps
 
@@ -43,56 +54,69 @@ Critically, no Suricata alert fired for this traffic. The finding was made by hu
 
     sudo grep "cacheflow.live" /var/log/suricata/eve.json | wc -l
 
-Result: 12 events in the observation window.
+Result: 12 events for cacheflow.live alone in the observation window. Subsequent inspection revealed similar volumes across the other rotating domains.
 
 ### 2. Pull detailed event structure
 
-Used jq to extract relevant fields from the matching events:
+Used `jq` to extract relevant fields from the matching events:
 
     sudo grep "cacheflow.live" /var/log/suricata/eve.json | jq '{time: .timestamp, host: .http.hostname, url: .http.url, method: .http.http_method, status: .http.status, length: .http.length}'
 
-This confirmed the consistent beacon pattern across all events.
+This confirmed the consistent beacon pattern across all events and across all related domains.
 
-![Suricata eve.json showing repeated HTTP beacons to za8.cacheflow.live](images/cacheflow-eve-json-events.png)
+### 3. OSINT lookup — VirusTotal
 
-### 3. OSINT lookup - VirusTotal
-
-Queried cacheflow.live on VirusTotal. Findings:
+Queried `cacheflow.live` on VirusTotal. Findings:
 
 - Detection ratio: 0/91 (no vendors flag as malicious)
-- Tag: Anonymizers (per alphaMountain.ai categorization)
+- Tag: **Anonymizers** (per alphaMountain.ai categorization)
 - Tag: top-1M (high-traffic domain)
-- 54+ sibling subdomains following country-code naming (at*, bg*, be*, za*), each resolving to different country-located IPs
-- Communicating files include Chrome extension ID omghfjlpggmjjaagoclmmobgdodcjboh - corresponding to Browsec VPN
+- 54+ sibling subdomains following country-code naming, each resolving to different country-located IPs
+- Communicating files include Chrome extension ID `omghfjlpggmjjaagoclmmobgdodcjboh` — corresponding to Browsec VPN
 
-### 4. Hypothesis formed
+The other observed domains (cachequick.pro, cachequick.live, speedstream.info, datadistribute.live) followed the same VirusTotal pattern: 0 malicious detections, anonymizer-related categorization, and country-coded subdomain infrastructure.
 
-The country-coded subdomain infrastructure plus the anonymizer tag indicated a commercial VPN backend. The communicating extension was Browsec VPN, which was confirmed installed on the VM under test.
+### 4. Multi-domain infrastructure observation
 
-### 5. Hypothesis testing - process of elimination
+The captured traffic showed the same beacon pattern across multiple parent domains. All shared:
+
+- Country-code subdomain naming
+- Identical `/api/test?<random_number>` endpoint structure
+- Same Chrome User-Agent
+- Plain HTTP transport
+- Tiny ~18-byte responses
+
+This pattern is consistent with rotating backend infrastructure used by commercial anonymizer services for redundancy and to resist domain-based blocking. From a SOC perspective, it also resembles the domain-rotation techniques used by malicious C2 infrastructure — meaning detection rules that match on the **pattern** (country-coded subdomain + tiny HTTP beacon + `/api/test` endpoint) would be more durable than rules matching specific domains.
+
+### 5. Hypothesis formed
+
+The country-coded subdomain infrastructure across multiple parent domains, combined with the anonymizer tag on VirusTotal, indicated a commercial VPN backend with rotation. The communicating extension was Browsec VPN, confirmed installed on the VM under test.
+
+### 6. Hypothesis testing — process of elimination
 
 - Disabled the Browsec VPN extension in Chrome
 - Recorded the latest beacon timestamp before disabling
 - Waited 5+ minutes
 - Re-checked the latest beacon timestamp
 
-Result: timestamp unchanged - no new beacons after disabling. Hypothesis confirmed.
+Result: timestamp unchanged across all related domains — no new beacons after disabling. Hypothesis confirmed.
 
-### 6. Remediation
+### 7. Remediation
 
-Uninstalled Browsec VPN. Confirmed no further beacons appeared in eve.json.
+Uninstalled Browsec VPN. Confirmed no further beacons appeared in `eve.json` for any of the observed domains.
 
-## Findings and Classification
+## Findings & Classification
 
 | Field | Value |
 |-------|-------|
-| Domain | cacheflow.live |
-| Function | VPN backend (country-distributed endpoints) |
+| Primary domain | cacheflow.live |
+| Related rotating domains | cachequick.pro, cachequick.live, speedstream.info, datadistribute.live |
+| Function | VPN backend with country-distributed endpoints and domain rotation |
 | Operator | Browsec VPN extension |
-| Malware status | Not malicious (0/91 on VirusTotal) |
+| Malware status | Not malicious (0/91 on VirusTotal across all domains) |
 | Category | Anonymizer / VPN |
 | Local cause | Browsec VPN browser extension |
-| Communication | Plain HTTP heartbeat to country-coded subdomains |
+| Communication | Plain HTTP heartbeats to country-coded subdomains across rotating parent domains |
 
 ## SOC Relevance
 
@@ -103,14 +127,15 @@ In a corporate SOC, anonymizer/VPN detections like this are commonly escalated e
 - May violate split-tunnel policies in regulated industries
 - Tunnel traffic to externally-controlled infrastructure
 
-This investigation demonstrates the workflow for identifying such traffic without relying on alert rules - through passive log analysis and OSINT correlation.
+The multi-domain rotation observed here is particularly relevant — single-domain blocklists are insufficient when extensions automatically rotate across multiple backend domains. This investigation also demonstrates the value of passive log analysis: the finding came from `eve.json`, not from any signature-based alert.
 
 ## Lessons Learned
 
-1. Suricata's eve.json is more valuable than fast.log for hunting - most interesting findings come from the structured data, not from alerts that fired.
-2. VirusTotal's Relations and Communicating Files sections are often more revealing than the headline detection ratio.
+1. Suricata's `eve.json` is more valuable than `fast.log` for hunting — most interesting findings come from the structured data, not from alerts that fired.
+2. VirusTotal's "Relations" and "Communicating Files" sections are often more revealing than the headline detection ratio.
 3. Process-of-elimination testing (disable, observe, confirm) is the rigorous standard for root cause analysis.
-4. A 0/91 detection ratio does not mean safe - anonymizer and PUP infrastructure regularly sits at 0 detections because it sits in a gray zone rather than being outright malicious.
+4. A 0/91 detection ratio does not mean "safe" — anonymizer and PUP infrastructure regularly sits at 0 detections because it sits in a gray zone rather than being outright malicious.
+5. Detection should focus on patterns, not single indicators. Blocking one domain isn't enough when an extension rotates across many — pattern-based rules (regex on URL structure, beacon size, or subdomain naming) are more durable than IP/domain blocklists.
 
 ## Tools Used
 
@@ -123,5 +148,6 @@ This investigation demonstrates the workflow for identifying such traffic withou
 
 - Add Zeek for behavioral network logging alongside Suricata
 - Deploy Wazuh manager for SIEM-style correlation
-- Write custom Suricata rules tuned for this environment
+- Write custom Suricata rules tuned for this environment, including pattern-based rules for rotating beacon infrastructure
 - Forward Suricata logs into Wazuh for unified alerting
+Forward Suricata logs into Wazuh for unified alerting
